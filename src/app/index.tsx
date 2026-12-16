@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   Image,
   Platform,
@@ -25,7 +25,57 @@ type Project = {
   priceRange: string;
   biggestRisk: string;
   validationNotes: string;
+  suggestionsStatus: "loading" | "ready" | "error";
+  visualBrief: string;
+  visuals: string[];
 };
+
+const API_BASE = "https://founderai-osfr.onrender.com";
+
+// The backend sleeps when idle and can take 30s+ to wake, and image generation
+// itself is slow, so allow generous timeouts but never hang forever.
+async function postJSON<T>(path: string, body: unknown, timeoutMs: number): Promise<T> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetch(`${API_BASE}${path}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      signal: controller.signal,
+    });
+    const text = await response.text();
+    let data: any = null;
+    try {
+      data = JSON.parse(text);
+    } catch {
+      // Server returned HTML (e.g. a 502 page while waking up).
+    }
+    if (!response.ok || data === null) {
+      throw new Error(data?.error || `Server error (${response.status}). Please try again.`);
+    }
+    return data as T;
+  } catch (error: any) {
+    if (error?.name === "AbortError") {
+      throw new Error("This is taking longer than usual. Please try again.");
+    }
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Wake the backend as soon as the app opens so the first real request is fast.
+function warmUpServer() {
+  fetch(API_BASE).catch(() => {});
+}
+
+// Image models may return hosted URLs or raw base64; make both displayable.
+function toImageUri(value: string) {
+  if (/^(https?:|data:)/.test(value)) return value;
+  return `data:image/png;base64,${value}`;
+}
+
 const pastelColors = [
   "#EAF4EC",
   "#EAF2FB",
@@ -46,26 +96,7 @@ type MarketSuggestions = {
 async function getMarketSuggestions(
   idea: string
 ): Promise<MarketSuggestions> {
-  const response = await fetch(
-    "https://founderai-osfr.onrender.com/suggest-market",
-    {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({ idea }),
-    }
-  );
-
-  const data = await response.json();
-
-  if (!response.ok) {
-    throw new Error(
-      data.error || "Could not create suggestions."
-    );
-  }
-
-  return data;
+  return postJSON<MarketSuggestions>("/suggest-market", { idea }, 60000);
 }
 type TabName = "Overview" | "Market" | "Pricing & Risk" | "Visualize" | "Validation" | "Notes";
 type VisualKind = "sketch" | "line" | "clay" | "blueprint" | "package" | "ui";
@@ -276,6 +307,7 @@ function SuggestionCard({
   value,
   onChange,
   placeholder,
+  status = "ready",
 }: {
   label: string;
   title: string;
@@ -283,6 +315,7 @@ function SuggestionCard({
   value: string;
   onChange: (value: string) => void;
   placeholder: string;
+  status?: Project["suggestionsStatus"];
 }) {
   const [editing, setEditing] = useState(false);
 
@@ -328,9 +361,15 @@ function SuggestionCard({
         </View>
       ) : (
         <View style={styles.waitingSuggestion}>
-          <Text style={styles.waitingTitle}>Suggestion pending</Text>
+          <Text style={styles.waitingTitle}>
+            {status === "loading" ? "Working on a suggestion…" : status === "error" ? "Suggestion unavailable" : "Suggestion pending"}
+          </Text>
           <Text style={styles.waitingCopy}>
-            A starting point will appear here based on your idea.
+            {status === "loading"
+              ? "This usually takes a few seconds."
+              : status === "error"
+              ? "We couldn't reach the assistant. You can add your own thoughts instead."
+              : "A starting point will appear here based on your idea."}
           </Text>
           <Pressable onPress={() => setEditing(true)}>
             <Text style={styles.inlineLink}>Add optional comments</Text>
@@ -370,6 +409,7 @@ function Market({ project, updateField }: { project: Project; updateField: (fiel
           helper="The assistant will suggest one clear group based on the idea—not ask you to define an entire market."
           value={project.targetCustomer}
           onChange={(value) => updateField("targetCustomer", value)}
+          status={project.suggestionsStatus}
           placeholder="A possible first customer..."
         />
 
@@ -379,6 +419,7 @@ function Market({ project, updateField }: { project: Project; updateField: (fiel
           helper="This will be written in simple words and treated as a possibility, not a final answer."
           value={project.customerProblem}
           onChange={(value) => updateField("customerProblem", value)}
+          status={project.suggestionsStatus}
           placeholder="This could help people..."
         />
 
@@ -388,6 +429,7 @@ function Market({ project, updateField }: { project: Project; updateField: (fiel
           helper="The assistant will place competitors, substitutes, and simple workarounds here automatically."
           value={project.alternatives}
           onChange={(value) => updateField("alternatives", value)}
+          status={project.suggestionsStatus}
           placeholder="People may currently use..."
         />
       </View>
@@ -445,32 +487,41 @@ function Preview({ kind }: { kind: VisualKind }) {
 }
 
 async function generateVisuals(brief: string): Promise<string[]> {
-  const response = await fetch("https://founderai-osfr.onrender.com/generate-visual", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ brief }),
-  });
-  const data = await response.json();
-  if (!response.ok) throw new Error(data.error || "Could not generate images.");
-  return data.images;
+  const data = await postJSON<{ images?: string[] }>("/generate-visual", { brief }, 180000);
+  const images = (data.images || []).filter(Boolean).map(toImageUri);
+  if (images.length === 0) throw new Error("No images came back. Please try again.");
+  return images;
 }
 
-function Visualize() {
-  const [brief, setBrief] = useState("");
-  const [images, setImages] = useState<string[]>([]);
-  const [loading, setLoading] = useState(false);
+function Visualize({
+  project,
+  updateProject,
+}: {
+  project: Project;
+  updateProject: (id: string, changes: Partial<Project>) => void;
+}) {
+  const brief = project.visualBrief;
+  const images = project.visuals;
+  // Track loading/errors per project so switching tabs or projects doesn't lose a
+  // generation that is still running.
+  const [loadingIds, setLoadingIds] = useState<Record<string, boolean>>({});
+  const [errors, setErrors] = useState<Record<string, string>>({});
+  const loading = !!loadingIds[project.id];
+  const error = errors[project.id];
 
   async function handleGenerate() {
-    if (!brief.trim()) return;
-    setLoading(true);
-    setImages([]);
+    if (!brief.trim() || loading) return;
+    const id = project.id;
+    setLoadingIds((c) => ({ ...c, [id]: true }));
+    setErrors((c) => ({ ...c, [id]: "" }));
     try {
       const results = await generateVisuals(brief);
-      setImages(results);
-    } catch (error) {
-      console.error("Visual generation error:", error);
+      updateProject(id, { visuals: results });
+    } catch (err: any) {
+      console.error("Visual generation error:", err);
+      setErrors((c) => ({ ...c, [id]: err?.message || "Could not generate images." }));
     } finally {
-      setLoading(false);
+      setLoadingIds((c) => ({ ...c, [id]: false }));
     }
   }
 
@@ -484,7 +535,7 @@ function Visualize() {
         <Text style={styles.cardCopy}>Add the form, material, mood, colour, or setting you imagine. Keep it rough—the concept can evolve.</Text>
         <TextInput
           value={brief}
-          onChangeText={setBrief}
+          onChangeText={(value) => updateProject(project.id, { visualBrief: value })}
           multiline
           textAlignVertical="top"
           placeholder="Example: matcha ice cube tray, minimal soft-touch silicone, pale green, natural kitchen countertop setting..."
@@ -495,10 +546,12 @@ function Visualize() {
 
       <View style={styles.generateBar}>
         <View><Text style={styles.cardLabel}>READY WHEN YOU ARE</Text><Text style={styles.generateTitle}>{loading ? "Generating concepts..." : "Create Design Concepts"}</Text></View>
-        <Pressable onPress={handleGenerate} disabled={loading || !brief.trim()} style={styles.primaryButton}>
-          <Text style={styles.primaryText}>{loading ? "Generating..." : "Generate"}</Text>
+        <Pressable onPress={handleGenerate} disabled={loading || !brief.trim()} style={[styles.primaryButton, (loading || !brief.trim()) && styles.primaryDisabled]}>
+          <Text style={[styles.primaryText, (loading || !brief.trim()) && styles.primaryTextDisabled]}>{loading ? "Generating..." : "Generate"}</Text>
         </Pressable>
       </View>
+      {loading ? <Text style={styles.statusNote}>Image generation can take up to a minute. You can keep working in other tabs.</Text> : null}
+      {error ? <Text style={styles.errorNote}>{error}</Text> : null}
 
       {images.length > 0 ? (
         <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 16, marginTop: 24 }}>
@@ -535,6 +588,7 @@ function Validation({
         helper="A practical starting point based on your idea."
         value={project.validationNotes}
         onChange={(value) => updateField("validationNotes", value)}
+        status={project.suggestionsStatus}
         placeholder="Add a possible test..."
       />
     </View>
@@ -561,6 +615,14 @@ export default function Index() {
   const [showNew, setShowNew] = useState(true); const [sidebarOpen, setSidebarOpen] = useState(false);
   const activeProject = useMemo(() => projects.find((p) => p.id === activeId), [projects, activeId]);
 
+  useEffect(() => {
+    warmUpServer();
+  }, []);
+
+  function updateProject(id: string, changes: Partial<Project>) {
+    setProjects((current) => current.map((p) => (p.id === id ? { ...p, ...changes } : p)));
+  }
+
   async function createProject() {
     const description = idea.trim();
 
@@ -584,6 +646,9 @@ export default function Index() {
       priceRange: "",
       biggestRisk: "",
       validationNotes: "",
+      suggestionsStatus: "loading",
+      visualBrief: "",
+      visuals: [],
     };
 
     setProjects((current) => [project, ...current]);
@@ -606,6 +671,7 @@ export default function Index() {
                 priceRange: suggestions.priceRange || "",
                 biggestRisk: suggestions.biggestRisk || "",
                 validationNotes: suggestions.validationIdea || "",
+                suggestionsStatus: "ready",
               }
             : item
         )
@@ -614,6 +680,7 @@ export default function Index() {
       setActiveTab("Market");
     } catch (error) {
       console.error("AI suggestion error:", error);
+      updateProject(projectId, { suggestionsStatus: "error" });
     }
   }
 
@@ -651,7 +718,7 @@ export default function Index() {
             {activeTab === "Overview" && <Overview project={activeProject} goMarket={() => setActiveTab("Market")} goVisuals={() => setActiveTab("Visualize")}/>} 
             {activeTab === "Market" && <Market project={activeProject} updateField={updateField}/>}
             {activeTab === "Pricing & Risk" && <PricingRisk project={activeProject} updateField={updateField}/>}
-            {activeTab === "Visualize" && <Visualize/>}
+            {activeTab === "Visualize" && <Visualize project={activeProject} updateProject={updateProject}/>}
             {activeTab === "Validation" && (
               <Validation
                 project={activeProject}
@@ -805,6 +872,8 @@ const styles = StyleSheet.create({
   radioActive: { borderColor: "#4D6657" },
   radioInner: { width: 9, height: 9, borderRadius: 5, backgroundColor: "#4D6657" },
   generateBar: { marginTop: 20, borderRadius: 18, borderWidth: 1, borderColor: "#DCE0DA", backgroundColor: "#EEF1EC", padding: 19, flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 18 },
+  statusNote: { color: "#6F7A72", fontSize: 12, lineHeight: 18, marginTop: 12 },
+  errorNote: { color: "#A2483A", fontSize: 13, lineHeight: 20, marginTop: 12, fontWeight: "600" },
   generateTitle: { color: "#2A392F", fontSize: 16, fontWeight: "700", marginTop: 5 },
 
   validationList: { borderTopWidth: 1, borderTopColor: "#DDDED8" },

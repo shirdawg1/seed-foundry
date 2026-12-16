@@ -647,7 +647,7 @@ export default function Index() {
       biggestRisk: "",
       validationNotes: "",
       suggestionsStatus: "loading",
-      visualBrief: "",
+      visualBrief: description, // Pre-fill Visualize with the original idea; still editable.
       visuals: [],
     };
 
